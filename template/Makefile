@@ -28,7 +28,7 @@ LDLIBS   := -pthread
 
 build: $(BIN)
 clean:
-	$(RM) $(OBJS) $(BIN)
+	$(RM) $(OBJS) $(BIN) ../template-relaxed.so ../template-read-path.so ../template-atomic.so ../template-combined.so
 
 define BUILD_C
 %.$(1).o: %.$(1) $$(HDRS_C) Makefile
@@ -44,3 +44,15 @@ $(foreach EXT,$(EXT_CXX),$(eval $(call BUILD_CXX,$(EXT))))
 
 $(BIN): $(OBJS) Makefile
 	$(LD) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+
+# Each experiment has its own artifact so builds can be compared independently.
+.PHONY: experiments
+experiments: ../template-relaxed.so ../template-read-path.so ../template-atomic.so ../template-combined.so
+
+../template-relaxed.so: STM_EXPERIMENT := 1
+../template-read-path.so: STM_EXPERIMENT := 2
+../template-atomic.so: STM_EXPERIMENT := 3
+../template-combined.so: STM_EXPERIMENT := 4
+../template-relaxed.so ../template-read-path.so ../template-atomic.so ../template-combined.so: tm.cpp $(HDRS_CXX) Makefile
+	$(CXX) $(CXXFLAGS) -DSTM_EXPERIMENT=$(STM_EXPERIMENT) $(LDFLAGS) -o $@ $< $(LDLIBS)

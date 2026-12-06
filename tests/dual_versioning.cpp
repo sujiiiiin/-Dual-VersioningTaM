@@ -11,6 +11,14 @@ using Task = std::function<void(tx_t)>;
 static void batch(shared_t shared, std::vector<Task> tasks, std::vector<bool> ro = {}) {
     auto r = static_cast<Region*>(shared);
     auto blocker = tm_begin(shared, true);
+#if STM_RELAXED_BATCHER
+    // This helper specifically tests several transactions admitted together.
+    // The relaxed admission policy is exercised separately below.
+    {
+        std::lock_guard<std::mutex> guard(r->gate);
+        r->committed_rw = true;
+    }
+#endif
     std::vector<std::thread> threads;
     for (size_t i = 0; i < tasks.size(); ++i)
         threads.emplace_back([&, i] {
@@ -196,5 +204,47 @@ int main() {
         assert(std::memcmp(output.get(), input.get(), alignment * 2) == 0 && tm_end(region, tx));
         tm_destroy(region);
     }
+#if STM_RELAXED_BATCHER
+    auto region = tm_create(8, 8);
+    assert(region);
+    auto* state = static_cast<Region*>(region);
+    auto initial = tm_begin(region, true);
+    std::atomic<bool> joined{false};
+    std::thread reader([&] {
+        assert(read_value(region, tm_start(region)) == 0);
+        joined.store(true);
+    });
+    while (!joined.load()) std::this_thread::yield();
+    reader.join(); // This reader finished while the initial transaction was still open.
+    assert(tm_end(region, initial));
+
+    auto active = tm_begin(region, false);
+    auto existing_reader = tm_begin(region, true);
+    uint64_t updated = 55, snapshot = 1;
+    assert(tm_write(region, active, &updated, 8, tm_start(region)));
+    assert(tm_end(region, active));
+    std::thread later([&] { assert(read_value(region, tm_start(region)) == 55); });
+    for (;;) {
+        std::lock_guard<std::mutex> guard(state->gate);
+        if (state->waiting == 1) break;
+    }
+    assert(tm_read(region, existing_reader, tm_start(region), 8, &snapshot) && snapshot == 0);
+    assert(tm_end(region, existing_reader));
+    later.join();
+    tm_destroy(region);
+#elif STM_EXPERIMENT == 3
+    auto region = tm_create(8, 8);
+    assert(region);
+    auto* state = static_cast<Region*>(region);
+    state->epoch = max_epoch;
+    auto tx = tm_begin(region, false);
+    uint64_t updated = 55;
+    assert(tm_write(region, tx, &updated, 8, tm_start(region)));
+    assert(tm_end(region, tx));
+    assert(state->epoch == 1);
+    assert(read_value(region, tm_start(region)) == 55);
+    assert(tm_end(region, tm_begin(region, false)));
+    tm_destroy(region);
+#endif
     std::cout << "dual-versioning correctness tests passed\n";
 }
