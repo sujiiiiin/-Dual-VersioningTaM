@@ -11,14 +11,12 @@ using Task = std::function<void(tx_t)>;
 static void batch(shared_t shared, std::vector<Task> tasks, std::vector<bool> ro = {}) {
     auto r = static_cast<Region*>(shared);
     auto blocker = tm_begin(shared, true);
-#if STM_RELAXED_BATCHER
     // This helper specifically tests several transactions admitted together.
     // The relaxed admission policy is exercised separately below.
     {
-        std::lock_guard<std::mutex> guard(r->gate);
-        r->committed_rw = true;
+        std::lock_guard<Spin> guard(r->gate);
+        r->rw_ended = r->rw_committed = true;
     }
-#endif
     std::vector<std::thread> threads;
     for (size_t i = 0; i < tasks.size(); ++i)
         threads.emplace_back([&, i] {
@@ -27,9 +25,10 @@ static void batch(shared_t shared, std::vector<Task> tasks, std::vector<bool> ro
             tasks[i](tx);
         });
     for (;;) {
-        std::unique_lock<std::mutex> lock(r->gate);
-        if (r->waiting == tasks.size()) break;
-        lock.unlock();
+        {
+            std::lock_guard<Spin> lock(r->gate);
+            if (r->waiting == tasks.size()) break;
+        }
         std::this_thread::yield();
     }
     assert(tm_end(shared, blocker));
@@ -204,7 +203,7 @@ int main() {
         assert(std::memcmp(output.get(), input.get(), alignment * 2) == 0 && tm_end(region, tx));
         tm_destroy(region);
     }
-#if STM_RELAXED_BATCHER
+    {
     auto region = tm_create(8, 8);
     assert(region);
     auto* state = static_cast<Region*>(region);
@@ -225,14 +224,44 @@ int main() {
     assert(tm_end(region, active));
     std::thread later([&] { assert(read_value(region, tm_start(region)) == 55); });
     for (;;) {
-        std::lock_guard<std::mutex> guard(state->gate);
-        if (state->waiting == 1) break;
+        {
+            std::lock_guard<Spin> guard(state->gate);
+            if (state->waiting == 1) break;
+        }
+        std::this_thread::yield();
     }
     assert(tm_read(region, existing_reader, tm_start(region), 8, &snapshot) && snapshot == 0);
     assert(tm_end(region, existing_reader));
     later.join();
     tm_destroy(region);
-#elif STM_EXPERIMENT == 3
+    }
+    {
+    // An RW may join a running epoch until another RW has ended in it.
+    auto region = tm_create(16, 8);
+    auto* state = static_cast<Region*>(region);
+    auto other = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(tm_start(region)) + 8);
+    auto reader = tm_begin(region, true);
+    auto first = tm_begin(region, false), second = tm_begin(region, false);
+    assert(state->running == 3 && state->waiting == 0);
+    uint64_t one = 1, two = 2, seen = 9;
+    assert(tm_write(region, first, &one, 8, tm_start(region)));
+    assert(tm_write(region, second, &two, 8, other));
+    assert(tm_end(region, first) && tm_end(region, second));
+    std::thread late([&] { assert(read_value(region, tm_start(region)) == 1); });
+    for (;;) {
+        {
+            std::lock_guard<Spin> guard(state->gate);
+            if (state->waiting == 1) break;
+        }
+        std::this_thread::yield();
+    }
+    assert(tm_read(region, reader, other, 8, &seen) && seen == 0);
+    assert(tm_end(region, reader));
+    late.join();
+    assert(read_value(region, other) == 2);
+    tm_destroy(region);
+    }
+    {
     auto region = tm_create(8, 8);
     assert(region);
     auto* state = static_cast<Region*>(region);
@@ -245,6 +274,6 @@ int main() {
     assert(read_value(region, tm_start(region)) == 55);
     assert(tm_end(region, tm_begin(region, false)));
     tm_destroy(region);
-#endif
+    }
     std::cout << "dual-versioning correctness tests passed\n";
 }

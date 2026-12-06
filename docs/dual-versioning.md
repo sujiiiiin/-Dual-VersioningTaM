@@ -1,29 +1,34 @@
-# 第一版 dual-versioning STM
+# dual-versioning STM
 
 实现位于 `template/tm.cpp`，保持 `include/tm.hpp` 的 C ABI。依据
 `cc-project.pdf` §1.2、§1.3.2、§1.3.3、§2.2 以及 docs 中三份讲义。
 
 ## 执行与同步
 
-- 每个 region 有独立的严格 Batcher。第一个事务直接进入，其余事务排队；
-  当前 batch 的最后一个事务退出时，发布修改并唤醒全部排队事务。
-- 每个 aligned word 有两个副本。RO 始终读取本 epoch 不变的 readable 副本，
-  合法的 RO 读取不会因冲突 abort；RW 可以读取自己的 writable 副本。
-- word 元数据记录 epoch、首个访问者、多访问者标记、written 标记和 readable
-  副本编号。只有本 epoch 的唯一访问者可以写入；其他 RW 对已写 word 的访问
-  会 abort。多个 RW 可以共同读取尚未写入的 word。
-- 元数据为 16 bytes/word；每个 segment 的 64 个标准 mutex 按 word 下标分条，
-  只保护单个 word 操作，不跨用户代码或整个事务持锁。RO 不获取这些锁。
-- epoch gate 仅保护 batch 状态、segment 注册及 epoch 边界处理。
-  所有事务离开后才切换副本及回收内存；mutex 的同步同时发布下一批所需的数据。
-- 每个 RW 记录首次写入的 word。只有已提交事务的 word 会切换副本，重复写入
-  只切换一次。旧 epoch 的冲突元数据按需重置；abort 的写入保留为本 epoch 的
-  冲突标记，但永不发布。
+- 每个 region 有一个 Batcher。`gate` 是自旋锁，只保护 batch 成员计数、
+  segment 注册和 epoch 边界处理；等待下一 epoch 的事务在原子 `epoch`
+  计数上自旋（长时间等待时 `yield`），不进入内核睡眠。最后离开的事务完成
+  边界处理后以 release 语义推进 `epoch`，一次放行全部等待者。
+- 放宽的准入（讲义 Optimization 1）：没有事务排队时，RO 可以加入正在运行的
+  epoch，直到本 epoch 有 RW 提交；RW 可以加入，直到本 epoch 有 RW 结束
+  （提交或 abort）。一旦有事务排队，新事务一律排队，保证 epoch 能结束。
+- 每个 aligned word 有两个副本：`copies[0]` 是已提交状态，在 epoch 内不变；
+  `copies[1]` 存放本 epoch 的暂定写入。RO 直接从 `copies[0]` 连续拷贝，
+  合法的 RO 读取不会因冲突 abort。epoch 结束时只把已提交事务写过的 word
+  从 `copies[1]` 拷回 `copies[0]`，工作量与写操作数成正比。
+- word 元数据是一个 64 位原子字：epoch（40 位）、首个访问者 ID（21 位）、
+  多访问者标记和 written 标记，用 CAS 修改，RO 不访问它。只有本 epoch 的
+  唯一访问者可以写入；其他 RW 对已写 word 的访问会 abort。多个 RW 可以共同
+  读取尚未写入的 word。旧 epoch 的元数据按需视为未占用。
+- abort 的事务立即释放它写过的 word：这些 word 只被它独占访问过，释放后
+  同一 epoch 的其他 RW 不必与一次已作废的写入冲突。
+- 频繁写入的控制字段（`gate`、`epoch`、事务 ID 计数）各占一条缓存行，与每次
+  访问都读取的 segment 表分开，避免 false sharing。
 
 同一 batch 可以按“所有 RO 在先，成功 RW 在后”线性化：RO 只见上一
-epoch 的快照；成功 RW 对其他成功 RW 写入或释放的 word 不存在读取依赖，
-所以 RW 的成功修改可以按任意顺序串行化。新 begin 在上一 batch 有事务运行时
-必须等待，保证已返回的提交对后续事务可见。
+epoch 的快照，且只在本 epoch 尚无 RW 提交时才能加入；成功 RW 对其他成功
+RW 写入或释放的 word 不存在读取依赖，所以 RW 的成功修改可以按任意顺序串行化。
+任何 RW 提交之后，新事务都要等到下一 epoch，保证已返回的提交对后续事务可见。
 
 ## 地址及内存生命周期
 
@@ -76,48 +81,47 @@ ASAN_OPTIONS=detect_leaks=0 /tmp/dual-asan
 当前环境的 LeakSanitizer 无法执行所需的 ptrace；上述命令关闭 leak 检查，
 只验证地址错误及 UB。已另外通过 Valgrind 检查泄漏。
 
-本次验证（计算节点 `i28`，GCC 11.3）：
+本次验证（GCC 11.3）：
 
-- 确定性并发测试及重试/回收测试通过。
+- 确定性并发测试及重试/回收测试通过，包括放宽准入（RO/RW 中途加入）的场景。
 - ASan + UBSan 通过；ThreadSanitizer 通过。
-- Valgrind：0 errors，退出时 0 bytes / 0 blocks，全部分配已释放。
-- 官方 grader seed 453、2026 均通过全部检查，包括 1 GiB segment、首段和动态段反复回收。
+- Valgrind（`--fair-sched=yes`）：0 errors，全部分配已释放。
+- 官方 grader 三个 seed 均通过全部检查。
 - 原始日志保存在 `tests/logs/`（不纳入版本控制）。
 
-可以在计算节点复现另外两项检查：
+可以在计算节点复现另外两项检查。实现使用自旋等待，Valgrind 需要
+`--fair-sched=yes`，否则线程串行调度会让自旋极慢：
 
 ```bash
 g++ -O1 -g -std=c++17 -Iinclude -pthread -fsanitize=thread \
   tests/dual_versioning.cpp -o /tmp/dual-tsan
 /tmp/dual-tsan
-valgrind --leak-check=full --show-leak-kinds=all \
+valgrind --fair-sched=yes --leak-check=full --show-leak-kinds=all \
   --errors-for-leak-kinds=all --error-exitcode=1 ./tests/dual_versioning
 ```
 
-## 第一版的限制
+## 限制
 
-这是正确性优先的基础方案。严格 batch 的唤醒和 gate 争用、分条锁以及大型
-segment 的逐 word free 仍有开销；尚未实现 relaxed batcher 或原子控制字。
-数据 payload 共占原始大小的两倍，另有每 word 16 bytes 元数据。
-
-官方 grader 使用 `hardware_concurrency()` 决定线程数：在本次节点上为 40，
-超过申请的 4 CPU。其时间结果仅作运行记录，不能作为正式性能结论。
+等待采用自旋：线程数不超过 CPU 数时最快（官方 grader 按
+`hardware_concurrency()` 取线程数）；超额订阅时依靠周期性 `yield` 退让。
+数据 payload 共占原始大小的两倍，另有每 word 8 bytes 元数据。`tm_free`
+仍逐 word 登记写入，大型 segment 的释放与其大小成正比。
 
 ## 独占节点性能测试
 
-已提交 Slurm 作业 `3239748`：normal QoS、独占 1 节点、40 CPU、16 GiB
-内存、15 分钟。normal QoS 要求 GPU 资源，故同时预留该节点的 2 GPU；
-程序只用 CPU。提交时作业因 Priority 排队，尚无性能结果。
+Slurm 作业 `3278430`（debug QoS，节点 `i33`，40 CPU，affinity 覆盖全部
+40 个 grader 线程）运行 `python tests/performance.py 453 2026 454`，
+使用原版官方 grader，每个 seed 7 次测量：
 
-节点分配后自动调用 `python tests/performance.py`，用原版官方 grader
-分别测试 seed 453、2026、454（每个 seed 自带 7 次测量）。脚本检查 CPU
-分配及 affinity 是否覆盖 grader 的线程数，编译并保存二进制快照、校验和、
-CPU/编译器/Slurm 信息、逐次完整日志和 `summary.csv`。
+| seed | reference (ms) | 本实现 (ms) | 加速比 |
+|---|---|---|---|
+| 453 | 2188.72 | 703.79 | 3.11 |
+| 2026 | 2225.37 | 708.03 | 3.14 |
+| 454 | 2198.52 | 755.30 | 2.91 |
 
-作业输出为 `tests/logs/performance-3239748.log`，具体结果目录为
-`tests/logs/performance-3239748-<UTC timestamp>/`。这些运行产物不纳入版本控制。
+此前的第一版（严格 Batcher、condvar 唤醒、分条 mutex）在同类节点上
+仅为 1.09–1.17。主要瓶颈是每个 epoch 结束时全部线程经 condvar 唤醒并
+依次争抢 mutex；其次是 RO 读取与 batch 控制字段的 false sharing。
 
-```bash
-squeue -j 3239748
-sacct -j 3239748 --format=JobID,State,Elapsed,ExitCode
-```
+作业输出为 `tests/logs/performance-3278430.log`，结果目录为
+`tests/logs/performance-3278430-20261206T224714Z/`。
