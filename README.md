@@ -51,6 +51,62 @@ make -C grading clean
 make -C tests clean
 ```
 
+## Testing methodology
+
+### Deterministic concurrency tests
+
+Run `make -C tests check` to exercise read-your-writes, repeated writes,
+read-only snapshots, read/write conflicts, partial-operation rollback,
+transactional allocation and deallocation, independent concurrent writers,
+alignment handling, region isolation, and segment-slot reuse. The tests use
+white-box access only to schedule batches deterministically; transactional
+operations use the public API. Keep assertions enabled when running these tests.
+
+### Official course grader
+
+Build `reference/`, `template/`, and `grading/` as shown above. For a single seed,
+run `./grading/grading 453 ./reference.so ./template.so`. For the recorded
+three-seed procedure, run `python3 tests/performance.py 453 2026 454` inside a
+Slurm allocation that covers all grader workers. The runner rebuilds the three
+components, saves binary hashes and environment metadata, and records timings,
+exit codes, and correctness-check outcomes in `tests/logs/`.
+
+The unmodified grader runs the same workload against the reference and this
+implementation. In the recorded run, it used 40 worker threads, 5,000
+transactions per worker, and seven repetitions per seed. Its reported round time
+is the mean of the five fastest repetitions, discarding the two slowest.
+Speedup is reference round time divided by implementation round time.
+
+The grader also checks multi-word read/write operations with different
+alignments, multiple independent transactional memories, many segment
+allocations, large-region writes, and recycling of base and freed memory.
+A successful run must exit with code 0 and report `No shortcuts detected`.
+
+## Recorded official-grader results
+
+The latest saved run of the official course grader was performed by the author
+on **December 6, 2026**, on the Izar cluster (Slurm job `3278430`, node `i33`).
+The machine had two Intel Xeon Gold 6230 processors at 2.10 GHz, with 40 physical
+cores and one hardware thread per core. The allocation and CPU affinity covered
+all 40 grader workers. The compiler was GCC/G++ 11.3.0; the implementation and
+grader were built with `-O2` and C++17.
+
+| Seed | Reference round time (ms) | This implementation (ms) | Speedup | Grader checks | Exit code |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 453 | 2188.72 | 703.794 | 3.10989× | Passed | 0 |
+| 2026 | 2225.37 | 708.026 | 3.14306× | Passed | 0 |
+| 454 | 2198.52 | 755.304 | 2.91078× | Passed | 0 |
+
+All three seeds completed the workload correctness checks and reported
+`No shortcuts detected`. The measured speedup over the course reference was
+**2.91–3.14×**. These are the author's cluster measurements using the official
+grader, rather than a score issued by the remote course evaluation service.
+
+The table was transcribed from
+`tests/logs/performance-3278430-20261206T224714Z/summary.csv` and checked against
+the corresponding grader logs and `metadata.json`. Raw logs remain local and
+are excluded from Git; the results above are preserved in this README.
+
 ## Repository layout
 
 | Path | Contents |
