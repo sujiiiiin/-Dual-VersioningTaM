@@ -29,3 +29,22 @@
 # And of course, we do not leak the solution proposed by the TA :)
 solution/
 /.worktrees/
+
+# Local agent configuration and development snapshots
+/.agents/
+/.aws/
+/.codex/
+/.dev/
+
+# Generated files and local submission scripts
+/tests/logs/
+*.o
+*.so
+*.a
+__pycache__/
+*.py[cod]
+/grading/grading
+/playground/playground
+/tests/dual_versioning
+/tmp.sh
+/tmp2.sh
